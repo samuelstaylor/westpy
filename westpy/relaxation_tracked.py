@@ -991,6 +991,20 @@ class bfgs_iter_tracked(bfgs_iter):
 
         super()._save_final_geo()
 
+    def _save_stalled_geo(self):
+        if not self.l_track_state:
+            return super()._save_stalled_geo()
+
+        root_dir = os.getcwd() + "/"
+        work_dir = root_dir + self.folder_name + str(self.scf_iter) + "/"
+        if self.history:
+            self.history[-1]["total_force"] = float(self.grad_t)
+        if self.l_test_mode:
+            self._copy_step_for_test(work_dir)
+        self._write_tracking_state(self.prev_stash)
+
+        super()._save_stalled_geo()
+
     def _terminate_bfgs(self):
         if self.l_track_state:
             swaps = [r for r in self.history if r.get("swap")]

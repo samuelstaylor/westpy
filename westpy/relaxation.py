@@ -34,6 +34,7 @@ class bfgs_iter:
         trust_radius_ini (float): Initial ionic displacement in the structural relaxation
         trust_radius_min (float): Minimum ionic displacement in the structural relaxation
         trust_radius_max (float): Maximum ionic displacement in the structural relaxation
+        max_reset_same_pos (int): Stop when the BFGS history has been reset this many times from the same (best) geometry without any accepted step in between, i.e. the line search is cycling. 0 disables the check.
 
     :Example:
 
@@ -66,6 +67,7 @@ class bfgs_iter:
         trust_radius_ini: float = 0.5,
         trust_radius_min: float = 2.0e-4,
         trust_radius_max: float = 0.8,
+        max_reset_same_pos: int = 2,
     ):
         # how to run
         self.run_pw = run_pw
@@ -90,6 +92,7 @@ class bfgs_iter:
         self.trust_radius_ini = trust_radius_ini
         self.trust_radius_min = trust_radius_min
         self.trust_radius_max = trust_radius_max
+        self.max_reset_same_pos = max_reset_same_pos
 
         # internal parameters
         # parameters used in line search based on Wolfe conditions
@@ -103,6 +106,8 @@ class bfgs_iter:
         self.l_exx = False
         self.l_bse = False
         self.conv_bfgs = False
+        self.l_stalled = False
+        self.stalled_file = "bfgs_tmp.stalled.json"
         self.l_copy_save_dir = l_copy_save_dir
         if l_restart:
             self.start_iter = self._read_restart()
@@ -307,6 +312,8 @@ class bfgs_iter:
             self.nr_step_length = 0.0
             self.trust_radius_old = self.trust_radius_ini
             self.tr_min_hit = 0
+            self.reset_pos = None
+            self.n_reset_same_pos = 0
         else:
             # load from bfgs.tmp
             bfgs_tmp_file = os.getcwd() + "/" + self.tmp_file
@@ -323,6 +330,18 @@ class bfgs_iter:
             self.inv_hess = np.array(bfgs_data["inv_hess"])
             self.tr_min_hit = int(bfgs_data["tr_min_hit"])
             self.nr_step_length = float(bfgs_data["nr_step_length"])
+            if "n_reset_same_pos" in bfgs_data:
+                rp = bfgs_data["reset_pos"]
+                self.reset_pos = None if rp is None else np.array(rp)
+                self.n_reset_same_pos = int(bfgs_data["n_reset_same_pos"])
+            elif self.tr_min_hit == 1:
+                # bfgs_tmp.json written by an older westpy: tr_min_hit == 1 means
+                # the history was just reset at the saved position
+                self.reset_pos = self.pos_p.copy()
+                self.n_reset_same_pos = 1
+            else:
+                self.reset_pos = None
+                self.n_reset_same_pos = 0
 
             self.step_old = self.pos - self.pos_p
             self.trust_radius_old = self._scnorm(self.step_old)
@@ -364,6 +383,9 @@ class bfgs_iter:
                 break
 
             self._compute_new_position()
+            if self.l_stalled:
+                self._save_stalled_geo()
+                break
             self._write_new_pw_input()
             self._log("")
 
@@ -441,6 +463,9 @@ class bfgs_iter:
                 else:
                     self.tr_min_hit = 1
 
+                if self._check_reset_cycle():
+                    return
+
                 self._reset_bfgs()
                 self.step = -np.dot(self.inv_hess, self.grad)
                 self.nr_step_length = self._scnorm(self.step)
@@ -452,6 +477,8 @@ class bfgs_iter:
         else:
             # a new bfgs step is done
             self.bfgs_iter = self.bfgs_iter + 1
+            self.reset_pos = None
+            self.n_reset_same_pos = 0
 
             if self.bfgs_iter == 1:
                 self.step_accepted = False
@@ -497,6 +524,8 @@ class bfgs_iter:
             "inv_hess": self.inv_hess.tolist(),
             "tr_min_hit": self.tr_min_hit,
             "nr_step_length": self.nr_step_length,
+            "reset_pos": None if self.reset_pos is None else self.reset_pos.tolist(),
+            "n_reset_same_pos": self.n_reset_same_pos,
         }
         bfgs_tmp_file = os.getcwd() + "/" + self.tmp_file
         with open(bfgs_tmp_file, "w") as f:
@@ -506,6 +535,29 @@ class bfgs_iter:
         self.pos = self.pos + self.trust_radius * self.step
 
     def _write_new_pw_input(self):
+        root_dir = os.getcwd() + "/"
+        next_dir = root_dir + self.folder_name + str(self.scf_iter + 1) + "/"
+        if os.path.exists(next_dir):
+            shutil.rmtree(next_dir)
+        os.mkdir(next_dir)
+
+        self._write_positions(next_dir)
+
+        work_dir = root_dir + self.folder_name + str(self.scf_iter) + "/"
+        if self.l_copy_save_dir:
+            # copy .save directory from current to next step
+            old_save_dir = work_dir + self.pw_prefix + ".save"
+            new_save_dir = next_dir + self.pw_prefix + ".save"
+            if os.path.exists(old_save_dir):
+                shutil.copytree(old_save_dir, new_save_dir)
+            self._log("")
+            self._log(f"Copied {self.pw_prefix}.save folder into {next_dir}")
+        shutil.rmtree(work_dir)
+
+    def _write_positions(self, dest_dir):
+        """
+        write pw.x (and nscf) inputs with the atomic positions self.pos into dest_dir
+        """
         # convert unit of atomic positions if necessary
         if self.pos_unit == "bohr":
             tmp_pos = np.reshape(self.pos, (self.pos.shape[0] // 3, 3))
@@ -519,13 +571,9 @@ class bfgs_iter:
             pos_to_write = self.pos
 
         root_dir = os.getcwd() + "/"
-        next_dir = root_dir + self.folder_name + str(self.scf_iter + 1) + "/"
-        if os.path.exists(next_dir):
-            shutil.rmtree(next_dir)
-        os.mkdir(next_dir)
 
         old_pw_in = root_dir + self.pw_input
-        new_pw_in = next_dir + self.pw_input
+        new_pw_in = dest_dir + self.pw_input
 
         with open(old_pw_in, "r") as f:
             lines = f.readlines()
@@ -549,7 +597,7 @@ class bfgs_iter:
         # also update the nscf file if needed
         if self.run_nscf:
             old_nscf_in = root_dir + self.nscf_input
-            new_nscf_in = next_dir + self.nscf_input
+            new_nscf_in = dest_dir + self.nscf_input
 
             with open(old_nscf_in, "r") as f:
                 lines = f.readlines()
@@ -570,16 +618,68 @@ class bfgs_iter:
             with open(new_nscf_in, "w") as f:
                 f.writelines(lines)
 
-        work_dir = root_dir + self.folder_name + str(self.scf_iter) + "/"
-        if self.l_copy_save_dir:
-            # copy .save directory from current to next step
-            old_save_dir = work_dir + self.pw_prefix + ".save"
-            new_save_dir = next_dir + self.pw_prefix + ".save"
-            if os.path.exists(old_save_dir):
-                shutil.copytree(old_save_dir, new_save_dir)
-            self._log("")
-            self._log(f"Copied {self.pw_prefix}.save folder into {next_dir}")
-        shutil.rmtree(work_dir)
+    def _check_reset_cycle(self):
+        """
+        Called right before the BFGS history is reset from the best geometry
+        (self.pos == self.pos_p) after a failed line search. Returns True (and
+        sets self.l_stalled) if the history has already been reset from this
+        same geometry max_reset_same_pos - 1 times with no accepted step in
+        between: the reset would restart the identical line search, so the
+        optimization would cycle forever.
+
+        This is needed because tr_min_hit is cleared by every intermediate
+        line-search step whose trust radius is above trust_radius_min, so the
+        "history already reset at previous step" stop never triggers when the
+        line search takes more than one step between resets.
+        """
+        if self.max_reset_same_pos <= 0:
+            return False
+
+        same = (
+            self.reset_pos is not None
+            and self.reset_pos.shape == self.pos.shape
+            and self._scnorm(self.pos - self.reset_pos) < 1.0e-8
+        )
+        if same:
+            self.n_reset_same_pos += 1
+        else:
+            self.reset_pos = np.array(self.pos, copy=True)
+            self.n_reset_same_pos = 1
+
+        self._log(
+            f"history resets from this geometry = {self.n_reset_same_pos:3d}"
+            f" (max {self.max_reset_same_pos})"
+        )
+        if self.n_reset_same_pos >= self.max_reset_same_pos:
+            self._log("line search keeps failing from the same geometry: stopping")
+            self._log("energy and forces are probably inconsistent at this geometry")
+            self.l_stalled = True
+            return True
+        return False
+
+    def _save_stalled_geo(self):
+        """
+        The relaxation is stuck. Write the lowest-energy geometry found
+        (self.pos == self.pos_p) to final_geo/ and move bfgs_tmp.json aside so
+        that a resubmission with l_restart does not resume the cycle.
+        """
+        root_dir = os.getcwd() + "/"
+        save_dir = root_dir + "final_geo/"
+        if os.path.exists(save_dir):
+            shutil.rmtree(save_dir)
+        os.mkdir(save_dir)
+        self._write_positions(save_dir)
+
+        bfgs_tmp_file = root_dir + self.tmp_file
+        if os.path.exists(bfgs_tmp_file):
+            os.replace(bfgs_tmp_file, root_dir + self.stalled_file)
+
+        self._log("")
+        self._log(f"Lowest-energy geometry (E = {self.energy_p:18.10f} Ry) written to {save_dir}")
+        self._log(f"{self.tmp_file} moved to {self.stalled_file}")
+        self._log(
+            f"Last computed step kept in {root_dir}{self.folder_name}{self.scf_iter}/"
+        )
 
     def _reset_bfgs(self):
         """
@@ -684,6 +784,12 @@ class bfgs_iter:
             self._log("End of BFGS Geometry Optimization")
             self._log("")
             self._log(f"Final energy = {self.energy:18.10f} Ry")
+        elif self.l_stalled:
+            self._log("")
+            self._log(
+                f"bfgs NOT converged: stopped after {self.scf_iter:3d} scf cycles and"
+                f" {self.bfgs_iter:3d} bfgs steps because the line search was cycling"
+            )
         else:
             self._log("The maximum number of steps has been reached")
 
