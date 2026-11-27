@@ -35,6 +35,9 @@ class bfgs_iter:
         trust_radius_min (float): Minimum ionic displacement in the structural relaxation
         trust_radius_max (float): Maximum ionic displacement in the structural relaxation
         max_reset_same_pos (int): Stop when the BFGS history has been reset this many times from the same (best) geometry without any accepted step in between, i.e. the line search is cycling. 0 disables the check.
+        l_symmetrize_forces (boolean): If True, symmetrize the gradient (forces) at every SCF cycle with the point-group symmetry of a reference structure before BFGS uses it (see westpy/force_symmetry.py). Default False: forces are used exactly as computed. Requires spglib.
+        symmetrize_reference (string): pw.x input file whose geometry defines the symmetry to impose (atoms in the same order as pw_input). Default None: use pw_input itself. A structure with the full point group keeps only totally symmetric forces; a structure distorted along one irrep (e.g. b2 of C4v, point group C2v) keeps forces invariant under its subgroup (a1 + b2). Only used if l_symmetrize_forces is True.
+        symmetrize_symprec (float): spglib tolerance in Angstrom used to find the symmetry of symmetrize_reference. Only used if l_symmetrize_forces is True.
 
     :Example:
 
@@ -68,6 +71,9 @@ class bfgs_iter:
         trust_radius_min: float = 2.0e-4,
         trust_radius_max: float = 0.8,
         max_reset_same_pos: int = 2,
+        l_symmetrize_forces: bool = False,
+        symmetrize_reference: str = None,
+        symmetrize_symprec: float = 1.0e-3,
     ):
         # how to run
         self.run_pw = run_pw
@@ -94,6 +100,12 @@ class bfgs_iter:
         self.trust_radius_max = trust_radius_max
         self.max_reset_same_pos = max_reset_same_pos
 
+        # optional force symmetrization (off by default)
+        self.l_symmetrize_forces = l_symmetrize_forces
+        self.symmetrize_reference = symmetrize_reference
+        self.symmetrize_symprec = symmetrize_symprec
+        self.symm_ops = None
+
         # internal parameters
         # parameters used in line search based on Wolfe conditions
         self.w1 = 0.01
@@ -116,6 +128,8 @@ class bfgs_iter:
         self._read_prefix()
         self._read_pos_unit()
         self._read_solver()
+        if self.l_symmetrize_forces:
+            self._setup_force_symmetrization()
 
     def _log(self, string: str, indent: int = 5):
         """
@@ -358,6 +372,8 @@ class bfgs_iter:
             self.scf_iter = scf_iter + 1
 
             self._run_calc()
+            if self.l_symmetrize_forces:
+                self._symmetrize_forces()
             self._initialize()
 
             self._log("")
@@ -390,6 +406,52 @@ class bfgs_iter:
             self._log("")
 
         self._terminate_bfgs()
+
+    def _setup_force_symmetrization(self):
+        """
+        find the symmetry operations of the reference structure (once, at start-up)
+        """
+        from westpy.force_symmetry import SymmetryOperations
+
+        ref = self.symmetrize_reference or self.pw_input
+        self.symm_ops = SymmetryOperations.from_file(ref, symprec=self.symmetrize_symprec)
+        self._log("Force symmetrization: ON")
+        self._log(f"  reference structure   : {ref}")
+        self._log(
+            f"  symmetry (symprec {self.symmetrize_symprec:g} A): "
+            f"{self.symm_ops.spacegroup}, point group {self.symm_ops.point_group}, "
+            f"{self.symm_ops.nops} operations"
+        )
+        self._log("")
+
+    def _symmetrize_forces(self):
+        """
+        replace self.grad_in by its part that is invariant under the reference symmetry
+        """
+        ops = self.symm_ops
+        nat = self.grad_in.size // 3
+        if nat != ops.nat:
+            self._log(
+                f"force symmetrization: {nat} atoms in the calculation, "
+                f"{ops.nat} in the reference structure"
+            )
+            exit()
+
+        grad_sym = ops.symmetrize_gradient(self.grad_in.reshape(nat, 3))
+
+        # report the removed part in Cartesian units (Ry/Bohr)
+        to_cart = np.linalg.inv(self.at.T) / self.alat
+        removed = (self.grad_in.reshape(nat, 3) - grad_sym) @ to_cart
+        total = self.grad_in.reshape(nat, 3) @ to_cart
+        dev = ops.deviation(self.pos_in.reshape(nat, 3))
+        self._log(
+            f"force symmetrization: |F| = {np.linalg.norm(total):.6f}, "
+            f"removed |dF| = {np.linalg.norm(removed):.6f}, "
+            f"max atom |dF| = {np.max(np.linalg.norm(removed, axis=1)):.6f} Ry/Bohr"
+        )
+        self._log(f"force symmetrization: geometry deviates from reference symmetry by {dev:.2e} A")
+
+        self.grad_in = np.ravel(grad_sym)
 
     def _save_traj(self):
         # save trajectory

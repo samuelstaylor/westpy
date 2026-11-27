@@ -1,5 +1,71 @@
 # Changelog (samuelstaylor/westpy fork)
 
+## 2026-11-27: optional force symmetrization in BFGS (`l_symmetrize_forces`)
+
+Files: `westpy/force_symmetry.py` (new), `westpy/relaxation.py`,
+`test-suite/test_force_symmetry.py` (new)
+
+### Why
+
+In the NV⁻/MgO ¹B₂ relaxation (`nv_mgo_state3`), the TDDFT excited-state forces
+at some geometries had a large component that breaks the C4v symmetry of the
+structure. It was a sideways force on the N atom of up to 0.03 Ry/Bohr at
+geometries only 0.004 Bohr from C4v, which group theory forbids for a
+non-degenerate state at first order. BFGS followed it into a spurious Cs
+geometry. The ground-state forces are symmetrized by `pw.x`; the `wbse.x`
+forces are not. The option below lets a relaxation be restricted to a chosen
+symmetry.
+
+### What
+
+Three new keyword arguments of `bfgs_iter` (and so of `bfgs_iter_tracked`),
+appended at the end of the signature:
+
+| argument | default | meaning |
+|---|---|---|
+| `l_symmetrize_forces` | `False` | symmetrize the gradient at every SCF cycle before BFGS uses it |
+| `symmetrize_reference` | `None` | pw.x input whose geometry defines the symmetry; `None` = `pw_input` |
+| `symmetrize_symprec` | `1.0e-3` | spglib tolerance (Å) for finding that symmetry |
+
+* At start-up, spglib finds the reference's symmetry operations and, for each
+  operation, which atom is mapped onto which. Atoms are compared by their
+  ATOMIC_POSITIONS label. The point group is logged. The run stops early if
+  the reference cannot be read, or if its atom count differs from the
+  calculation's.
+* After every SCF cycle, the crystal-coordinate gradient g is replaced by
+  (1/|G|) Σ_g (R_g⁻¹)ᵀ g(permuted), its totally symmetric part with respect to
+  the reference group. Per cycle the log shows the force norm, the removed part
+  (total and largest per atom, Ry/Bohr), and how far the current geometry
+  deviates from the reference symmetry.
+* Works for any point group. A reference with the full group keeps only
+  totally symmetric forces. A reference distorted along one irrep keeps the
+  forces invariant under the remaining subgroup. Example: a b₂-distorted C4v
+  structure has point group C2v, so a₁ + b₂ are kept.
+* Energies are not touched. Only the gradient that BFGS sees changes.
+* `westpy.force_symmetry` also provides `SymmetryOperations.symmetrize_positions`,
+  `symmetrize_cartesian` and `deviation`. They are useful for preparing exactly
+  symmetric starting geometries.
+
+### Backward compatibility
+
+* With the default `l_symmetrize_forces=False`, nothing new is imported or
+  called. The diff to `relaxation.py` is additive only (no existing line
+  changed). spglib is imported lazily, so it is needed only when the option is
+  used, and it is not a new dependency.
+* Checked: the same synthetic relaxation run with the previous westpy and with
+  this version gives byte-identical logs. `test_default_identical_to_explicit_false`
+  also checks that the default run equals an explicit
+  `l_symmetrize_forces=False` run.
+
+### Tests
+
+`test-suite/test_force_symmetry.py` (synthetic C4v cluster, no executables;
+skipped if spglib/ase are missing): operations of the reference, invariance and
+idempotence of the projection, position symmetrization, default run unchanged
+(N pulled off the axis by a symmetry-breaking term), symmetrized run staying
+exactly C4v while still relaxing axially, and a b₂-distorted (C2v) reference
+keeping b₂ but removing e. All existing tests still pass.
+
 ## 2026-11-25: BFGS stops when the line search keeps cycling (`max_reset_same_pos`)
 
 Files: `westpy/relaxation.py`, `westpy/relaxation_tracked.py`,
